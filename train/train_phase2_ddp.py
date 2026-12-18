@@ -75,7 +75,7 @@ class Phase2Model(nn.Module):
         # Keep frozen 2.6B Wan2.2 base weights in bfloat16 (~5.2 GB VRAM), adapters in float32.
         self.tower = self.tower.to(device=device, dtype=torch.bfloat16)
         self.tower.grad_checkpoint = True
-        with tf32(True):
+        with torch.no_grad(), tf32(True):
             self.tower.prepare(vdm["prompt_embedding"].to(device))
 
         heads = load_file(str(checkpoint("vidihand_v2/projector.safetensors")))
