@@ -167,10 +167,6 @@ class Phase2Model(nn.Module):
         (feat, special), _, caps = self.tower(
             latent_win, self.projector.seeds(latent_win.shape[2]), cache, capture, fork=False
         )
-        d = 1 if lead < 0 else 0
-        if d:
-            feat = feat[:, :, d:]
-            special = special[d:]
         f, h, w = feat.shape[2:]
         x = self.projector.grid(feat, intr_lat, canvas)
         s, hand = self.projector.hands(special, x, n_frames, lead, h, w)
@@ -237,7 +233,7 @@ def sample_window(clip: dict, max_latents: int, rng: random.Random, force_start:
         lead = -1
         start = 4 * l0 - 3
         n_frames = min(t_total - start, 4 * f_win)
-        feat_len = f_win
+        feat_len = f_win + 1
 
     ids = np.clip(start + lead + 4 * np.arange(feat_len), 0, len(intr) - 1)
     intr_lat = [tuple(map(float, row)) for row in intr[ids]]
