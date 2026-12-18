@@ -71,6 +71,7 @@ class ViDiHandV2:
                 module.load_state_dict(part(heads, f"{name}."), strict=True)
                 setattr(self, name, module.eval().to(self.device))
             self.mano = ManoModel(device=self.device)
+            self._soma = None
 
     def stream_windows(self, n):
         latents = self.latents
@@ -229,11 +230,27 @@ class ViDiHandV2:
         joints = torch.where((joints[..., 2] > 0).all(-1)[..., None, None], joints, torch.full_like(joints, float("nan")))
         return dict(joints3d=joints, presence=torch.sigmoid(torch.log(e2 / (1 - e2))))
 
-    def __call__(self, sample, mode="autoregressive", decode="clip", fit_mano=True, resize=480):
-        """Per-frame joints and their MANO fit (skipped with `fit_mano=False`) in the input camera; the video runs at a short side of
-        `resize` pixels (None: its own size), sides rounded to multiples of 32."""
+    def _get_soma(self, lod="mid", data_root=None):
+        from utils.soma_hand import SomaHandModel
+
+        if self._soma is None or self._soma.lod != lod:
+            self._soma = SomaHandModel(device=self.device, lod=lod, data_root=data_root)
+        return self._soma
+
+    def __call__(self, sample, mode="autoregressive", decode="clip", fit_mano=True, resize=480,
+                 hand_model="mano", soma_lod="mid", soma_data_root=None):
+        """Per-frame joints and hand-model fit in the input camera; the video runs at a short side of `resize` pixels
+        (None: its own size), sides rounded to multiples of 32.
+
+        `hand_model` selects the post-hoc fitted representation:
+          - `"mano"` (default): fits MANO when `fit_mano=True` (backwards-compatible).
+          - `"soma"`: fits native SOMA-X (`SOMAHandLayer`, 32-D articulation PCA) and returns `soma` in the output dict.
+          - `"both"`: fits both MANO and SOMA-X for Phase 0 A/B comparison.
+        """
         if mode not in MODES or decode not in DECODES:
             raise ValueError(f"mode is one of {MODES} and decode one of {DECODES}, got {mode!r} / {decode!r}")
+        if hand_model not in ("mano", "soma", "both"):
+            raise ValueError(f"hand_model must be 'mano', 'soma', or 'both', got {hand_model!r}")
         canvas = model_size(sample["video"].shape[2], sample["video"].shape[1], resize)
         if max(canvas) > 32 * ROPE_MAX_LEN:
             raise ValueError(f"ViDiHand2 runs on canvases of up to {32 * ROPE_MAX_LEN} pixels a side, got {canvas[0]} x {canvas[1]}: lower resize")
@@ -243,8 +260,12 @@ class ViDiHandV2:
         joints = np.where(valid[..., None, None], raw["joints3d"], np.nan).astype(np.float32)
         ids = np.asarray(sample["source_frame_ids"])
         joint = dict(joints3d=joints, valid=valid, source_frame_ids=ids)
-        if not fit_mano:
-            return dict(mano=None, joint=joint)
-        with torch.cuda.device(self.device):
-            mano = dict(self.mano.joint2mano(joints, valid), source_frame_ids=ids)
-        return dict(mano=mano, joint=joint)
+        result = dict(mano=None, joint=joint)
+        if hand_model in ("mano", "both") and fit_mano:
+            with torch.cuda.device(self.device):
+                result["mano"] = dict(self.mano.joint2mano(joints, valid), source_frame_ids=ids)
+        if hand_model in ("soma", "both"):
+            with torch.cuda.device(self.device):
+                soma_model = self._get_soma(lod=soma_lod, data_root=soma_data_root)
+                result["soma"] = dict(soma_model.joint2soma(joints, valid), source_frame_ids=ids)
+        return result

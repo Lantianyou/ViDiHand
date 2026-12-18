@@ -1,4 +1,4 @@
-"""Overlays of predicted hands on video frames: MANO meshes (nvdiffrast on the GPU, or a CPU rasteriser) and joint skeletons."""
+"""Overlays of predicted hands on video frames: MANO / SOMA-X meshes (nvdiffrast on the GPU, or a CPU rasteriser) and joint skeletons."""
 
 import warnings
 
@@ -7,6 +7,7 @@ import numpy as np
 import torch
 
 from utils.mano import ManoModel
+from utils.soma_hand import SOMA_PARENTS_25, SOMA_TO_MANO21
 
 try:
     import nvdiffrast.torch as dr
@@ -45,12 +46,13 @@ def _vertex_colours(mesh, faces, side):
 
 
 class Visualizer:
-    """Renders MANO meshes (`render_mano`) and joints (`render_joints`) of a prediction over its video, returning new frames."""
+    """Renders MANO meshes (`render_mano`), SOMA-X meshes (`render_soma`), generic dual-hand meshes (`render_meshes`),
+    and 21/25-joint skeletons (`render_joints`) over video frames."""
 
     def __init__(self, backend="gpu"):
         if backend not in ("cpu", "gpu"):
             raise ValueError("backend must be gpu or cpu")
-        self._mano = self._context = None
+        self._mano = self._soma = self._context = None
         if backend == "gpu":
             try:  # nvdiffrast builds its CUDA kernels on first use (needs the CUDA toolkit); any failure falls back to the cpu
                 if dr is None or not torch.cuda.is_available():
@@ -64,24 +66,40 @@ class Visualizer:
                 backend = "cpu"
         self.backend = backend
 
-    def render_mano(self, mano, video, K):
-        """Frames with the valid hands' MANO meshes drawn over them."""
-        if self._mano is None:
-            self._mano = ManoModel()
-        vertices = self._mano.mano2mesh(mano)
+    def render_meshes(self, vertices, faces_lr, valid, video, K):
+        """Render dual-hand camera-space meshes `vertices [T, 2, V, 3]` with per-side `faces_lr = (left_faces, right_faces)`."""
+        valid = np.asarray(valid, bool)
         if self.backend == "gpu":
-            return self._render_gpu(vertices, np.asarray(mano["valid"], bool), video, K)
+            return self._render_gpu(vertices, faces_lr, valid, video, K)
         output = np.array(video, copy=True)
         for t, image in enumerate(output):
             meshes = []
             for side in (0, 1):
-                if mano["valid"][t, side]:
-                    faces = self._mano.faces if side else self._mano.faces[:, [0, 2, 1]]
+                if valid[t, side]:
+                    faces = np.asarray(faces_lr[side], np.int64)
                     mesh = vertices[t, side].astype(np.float64)
                     meshes.append((mesh, faces[(mesh[faces, 2] > 1e-7).all(-1)], side))
             if meshes:
                 output[t] = self._draw_cpu(image, meshes, K[t])
         return output
+
+    def render_mano(self, mano, video, K):
+        """Frames with the valid hands' MANO meshes drawn over them."""
+        if self._mano is None:
+            self._mano = ManoModel()
+        vertices = self._mano.mano2mesh(mano)
+        faces_lr = (self._mano.faces[:, [0, 2, 1]], self._mano.faces)
+        return self.render_meshes(vertices, faces_lr, mano["valid"], video, K)
+
+    def render_soma(self, soma, video, K, lod=None, data_root=None):
+        """Frames with the valid hands' native SOMA-X meshes drawn over them (no x-mirror hack)."""
+        from utils.soma_hand import SomaHandModel
+
+        target_lod = lod or soma.get("lod", "mid")
+        if self._soma is None or self._soma.lod != target_lod:
+            self._soma = SomaHandModel(lod=target_lod, data_root=data_root)
+        vertices = self._soma.soma2mesh(soma)
+        return self.render_meshes(vertices, self._soma.faces, soma["valid"], video, K)
 
     @staticmethod
     def _draw_cpu(image, meshes, K):
@@ -124,11 +142,13 @@ class Visualizer:
         image[y[keep], x[keep]] = np.rint(np.clip(colour, 0, 1) * 255).astype(np.uint8)
         return image
 
-    def _render_gpu(self, vertices, valid, video, K):
-        """render_mano with nvdiffrast, in batches of frames."""
+    def _render_gpu(self, vertices, faces_lr, valid, video, K):
+        """Render dual-hand meshes with nvdiffrast, in batches of frames."""
         device = self._device
-        faces = torch.as_tensor(self._mano.faces.astype(np.int64), device=device)
-        sided = (faces[:, [0, 2, 1]], faces)
+        sided = (
+            torch.as_tensor(np.asarray(faces_lr[0], np.int64), device=device),
+            torch.as_tensor(np.asarray(faces_lr[1], np.int64), device=device),
+        )
         triangles = torch.cat((sided[0], sided[1] + vertices.shape[2])).int()
         tints = torch.as_tensor(np.stack(TINTS), device=device)
         output = np.array(video, copy=True)
@@ -171,11 +191,21 @@ class Visualizer:
         return output
 
     def render_joints(self, joints, video, K):
-        """Frames with the valid hands' joints and bones drawn over them."""
+        """Frames with the valid hands' joints and bones drawn over them (supports 21-joint MANO and 25-joint SOMA layouts)."""
+        num_joints = joints["joints3d"].shape[2]
+        if num_joints == 21:
+            parents = ManoModel.parents
+            colours = COLOURS
+        elif num_joints == 25:
+            parents = SOMA_PARENTS_25
+            colours = tuple(self._soma_colours(side) for side in (0, 1))
+        else:
+            raise ValueError(f"render_joints expects 21 (MANO) or 25 (SOMA) joints, got {num_joints}")
+
         output = np.array(video, copy=True)
         for t, image in enumerate(output):
-            pixels = np.zeros((2, 21, 2), np.int32)
-            visible = np.zeros((2, 21), bool)
+            pixels = np.zeros((2, num_joints, 2), np.int32)
+            visible = np.zeros((2, num_joints), bool)
             for side in (0, 1):
                 if not joints["valid"][t, side]:
                     continue
@@ -184,15 +214,25 @@ class Visualizer:
                 pixels[side, good] = np.rint(_project(points[good], K[t])).astype(np.int32)
                 visible[side] = good
             for side in (0, 1):
-                for child, parent in enumerate(ManoModel.parents[1:], 1):
+                for child, parent in enumerate(parents[1:], 1):
                     if visible[side, child] and visible[side, parent]:
                         a, b = tuple(pixels[side, parent]), tuple(pixels[side, child])
-                        colour = tuple((x + y) // 2 for x, y in zip(COLOURS[side][child], COLOURS[side][parent]))
+                        colour = tuple((x + y) // 2 for x, y in zip(colours[side][child], colours[side][parent]))
                         cv2.line(image, a, b, (0, 0, 0), 3, cv2.LINE_AA)
                         cv2.line(image, a, b, colour, 1, cv2.LINE_AA)
             for side in (0, 1):
                 for joint in np.flatnonzero(visible[side]):
                     point, radius = tuple(pixels[side, joint]), 3 if joint == 0 else 2
                     cv2.circle(image, point, radius + 1, (0, 0, 0), -1, cv2.LINE_AA)
-                    cv2.circle(image, point, radius, COLOURS[side][joint], -1, cv2.LINE_AA)
+                    cv2.circle(image, point, radius, colours[side][joint], -1, cv2.LINE_AA)
         return output
+
+    @staticmethod
+    def _soma_colours(side):
+        """Map the 21 MANO joint colours to the 25-joint SOMA layout (metacarpals reuse their finger MCP colour)."""
+        table = [COLOURS[side][0]] * 25
+        for mano_idx, soma_idx in enumerate(SOMA_TO_MANO21):
+            table[soma_idx] = COLOURS[side][mano_idx]
+        for meta_idx, mcp_idx in ((5, 6), (10, 11), (15, 16), (20, 21)):
+            table[meta_idx] = table[mcp_idx]
+        return tuple(table)

@@ -1,0 +1,5 @@
+# Additional dependencies for SOMA-X hand model (Apache-2.0 stack).
+# Install on top of PyTorch + CUDA environment:
+#   pip install -r requirements-soma.txt
+py-soma-x>=0.3.6
+warp-lang>=1.6.0
