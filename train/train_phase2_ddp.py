@@ -353,7 +353,20 @@ def evaluate_test(raw_model: Phase2Model, soma_model: SomaHandModel, test_paths:
     raw_model.eval()
     by_ds = {}
     all_w, all_pa = [], []
-    eval_paths = test_paths[:max_clips] if max_clips > 0 else test_paths
+    if max_clips > 0 and len(test_paths) > max_clips:
+        # Stratify evenly across datasets so every dataset contributes to best-checkpoint selection
+        grouped: dict[str, list[Path]] = {}
+        for p in test_paths:
+            ds_name = p.parents[1].name
+            grouped.setdefault(ds_name, []).append(p)
+        per_ds = max(1, max_clips // max(1, len(grouped)))
+        eval_paths = []
+        for ds_name in sorted(grouped):
+            ds_list = grouped[ds_name]
+            stride = max(1, len(ds_list) // per_ds)
+            eval_paths.extend(ds_list[::stride][:per_ds])
+    else:
+        eval_paths = test_paths
     for p in eval_paths:
         clip = torch.load(p, map_location="cpu", weights_only=False)
         ds = clip["dataset"]
