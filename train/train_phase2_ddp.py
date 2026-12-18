@@ -542,11 +542,16 @@ def main():
     # Initial zero-step evaluation on rank 0
     best_pa = float("inf")
     history = []
-    if rank == 0 and test_paths:
-        m0 = evaluate_test(raw_model, soma_model, test_paths, args.max_latents, device, max_clips=args.eval_max_clips)
-        print(f"[step 00000] init test: W={m0['overall_w_mpjpe_mm']:.2f}mm PA={m0['overall_pa_mpjpe_mm']:.2f}mm | {m0['per_dataset']}", flush=True)
-        best_pa = m0["overall_pa_mpjpe_mm"]
-        history.append(dict(step=0, **m0))
+    if rank == 0:
+        if test_paths:
+            m0 = evaluate_test(raw_model, soma_model, test_paths, args.max_latents, device, max_clips=args.eval_max_clips)
+            print(f"[step 00000] init test: W={m0['overall_w_mpjpe_mm']:.2f}mm PA={m0['overall_pa_mpjpe_mm']:.2f}mm | {m0['per_dataset']}", flush=True)
+            best_pa = m0["overall_pa_mpjpe_mm"]
+            history.append(dict(step=0, **m0))
+        # Seed *_best.safetensors with initial weights so downstream eval always finds a valid checkpoint.
+        save_file(raw_model.tower_adapter_state_dict(), str(args.out_dir / "tower_lora_best.safetensors"))
+        save_file({k: v.detach().cpu().contiguous() for k, v in raw_model.projector.state_dict().items()}, str(args.out_dir / "projector_best.safetensors"))
+        save_file({k: v.detach().cpu().contiguous() for k, v in raw_model.soma_head.state_dict().items()}, str(args.out_dir / "soma_head_best.safetensors"))
     if is_dist():
         dist.barrier()
 
@@ -558,7 +563,8 @@ def main():
         optimizer.zero_grad(set_to_none=True)
         for micro in range(args.grad_accum):
             # Sample a clip with at least 1 valid hand in the sampled window
-            for _ in range(50):
+            win1 = win2 = None
+            for _ in range(200):
                 clip = torch.load(train_paths[rng.randrange(len(train_paths))], map_location="cpu", weights_only=False)
                 if args.ar_rollout:
                     if clip["latent"].shape[1] < args.max_latents + 4:
