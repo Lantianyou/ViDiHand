@@ -5,6 +5,7 @@ import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint as grad_ckpt
 
 from utils.mano import FINGERS, PALM
 from vidihand_v2.archs.arch_utils import ray_features, rot6d_to_rotmat
@@ -138,6 +139,7 @@ class Tower(nn.Module):
         self.task_down = nn.Sequential(nn.LayerNorm(dim), nn.Linear(dim, hidden))
         self.gate_video = nn.Parameter(torch.empty(tap + 1, heads))
         self.gate_token = nn.Parameter(torch.empty(tap + 1, heads))
+        self.grad_checkpoint = False
 
     def prepare(self, prompt):
         device = self.patch_embedding.weight.device
@@ -232,7 +234,15 @@ class Tower(nn.Module):
                         hv_f, ht_f = hv, ht
                     hv_f, ht_f, _ = self.run_block(i, hv_f, ht_f, grid_sizes, tok_freqs, None, False)
                 last = i == len(self.blocks) - 1 and hv_f is not None
-                hv, ht, kv = self.run_block(i, hv, ht, grid_sizes, tok_freqs, ar, capture and i >= self.ar_from, not last)
+                keep = capture and i >= self.ar_from
+                if self.grad_checkpoint and torch.is_grad_enabled() and not keep:
+                    def _blk(_hv, _ht, _i=i, _ar=ar, _out=not last):
+                        h_v, h_t, _ = self.run_block(_i, _hv, _ht, grid_sizes, tok_freqs, _ar, False, _out)
+                        return h_v, h_t
+                    hv, ht = grad_ckpt(_blk, hv, ht, use_reentrant=False)
+                    kv = None
+                else:
+                    hv, ht, kv = self.run_block(i, hv, ht, grid_sizes, tok_freqs, ar, keep, not last)
                 caps.append(kv)
         fold = lambda t: t[:, :f * h * w].reshape(1, f, h, w, self.dim).permute(0, 4, 1, 2, 3).contiguous().float()
         read = lambda v, t: (fold(v), self.task_down(t.float()).reshape(f, self.n_tokens, -1))

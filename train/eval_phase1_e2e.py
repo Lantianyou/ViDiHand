@@ -20,6 +20,8 @@ from vidihand_v2.inference import load_model
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--soma-head", type=Path, required=True)
+    parser.add_argument("--tower-lora", type=Path, default=None)
+    parser.add_argument("--projector", type=Path, default=None)
     parser.add_argument("--video", type=Path, default=Path("datasets/sample/plant.mp4"))
     parser.add_argument("--camera", type=Path, default=Path("datasets/sample/plant_camera.json"))
     parser.add_argument("--out-dir", type=Path, default=Path("results/phase1_e2e"))
@@ -29,7 +31,13 @@ def main():
     sample = load_sample(args.video, args.camera)
 
     # 1. Zero-MANO SOMA-X inference
-    soma_pipe = load_model(device="cuda", soma_head_path=args.soma_head, soma_lod=args.lod)
+    soma_pipe = load_model(
+        device="cuda",
+        soma_head_path=args.soma_head,
+        soma_lod=args.lod,
+        tower_lora_path=args.tower_lora,
+        projector_path=args.projector,
+    )
     assert soma_pipe.mano is None, "Expected ZERO ManoModel instance when soma_head_path is provided!"
     pred_soma = soma_pipe(sample, hand_model="soma")
 

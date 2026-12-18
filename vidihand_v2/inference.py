@@ -25,13 +25,16 @@ HEADS = ("projector", "reader", "mano_heat", "amodal", "evidence", "gate", "tpre
 Window = namedtuple("Window", "start real frames latents lead")
 
 
-def load_model(device="cuda", soma_head_path=None, soma_lod="mid", soma_data_root=None):
+def load_model(device="cuda", soma_head_path=None, soma_lod="mid", soma_data_root=None,
+               tower_lora_path=None, projector_path=None):
     return ViDiHandV2(
         yaml.safe_load((Path(__file__).resolve().parent / "config.yaml").read_text()),
         device,
         soma_head_path=soma_head_path,
         soma_lod=soma_lod,
         soma_data_root=soma_data_root,
+        tower_lora_path=tower_lora_path,
+        projector_path=projector_path,
     )
 
 
@@ -42,7 +45,8 @@ class ViDiHandV2:
     then the five fingertips) and valid [T, 2]; `mano` holds global_orient [T, 2, 1, 3, 3], hand_pose [T, 2, 15, 3, 3] (rotation
     matrices, MANO mean pose included), betas [T, 2, 10], cam_trans [T, 2, 3] and valid; values of hands that are not valid are NaN."""
 
-    def __init__(self, cfg, device, soma_head_path=None, soma_lod="mid", soma_data_root=None):
+    def __init__(self, cfg, device, soma_head_path=None, soma_lod="mid", soma_data_root=None,
+                 tower_lora_path=None, projector_path=None):
         device = torch.device(device)
         if device.type != "cuda":
             raise ValueError("ViDiHand2 runs on CUDA only")
@@ -58,6 +62,11 @@ class ViDiHandV2:
             with torch.device("meta"):
                 self.tower = Tower(**dit, z_dim=vae["z_dim"], hidden=cfg["projector"]["hidden"], n_tokens=sum(tok.values()))
             self.tower.load_state_dict(part(vdm, "tower."), strict=True, assign=True)
+            if tower_lora_path is not None:
+                lora_sd = load_file(str(tower_lora_path))
+                missing, unexpected = self.tower.load_state_dict(lora_sd, strict=False)
+                if unexpected:
+                    raise RuntimeError(f"Unexpected keys in tower_lora_path: {unexpected[:5]}")
             self.tower = self.tower.eval().requires_grad_(False).to(self.device)
             with tf32(True):
                 self.tower.prepare(vdm["prompt_embedding"])
@@ -77,6 +86,9 @@ class ViDiHandV2:
                 module = getattr(self, name)
                 module.load_state_dict(part(heads, f"{name}."), strict=True)
                 setattr(self, name, module.eval().to(self.device))
+            if projector_path is not None:
+                self.projector.load_state_dict(load_file(str(projector_path)), strict=True)
+                self.projector = self.projector.eval().to(self.device)
             self.soma_head = None
             if soma_head_path is not None:
                 self.mano = None
