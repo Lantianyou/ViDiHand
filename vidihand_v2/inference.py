@@ -15,6 +15,7 @@ from utils.io import checkpoint, model_size, resize as resize_video, tf32
 from utils.mano import MIRROR, ManoModel
 from vidihand_v2.archs.arch_utils import (assemble_reads, depth_pairs, depth_roots, fuse, motion_cues, ray_joints, read_consistency, read_cues,
                                     read_moments, read_stats, solve_roots)
+from vidihand_v2.archs.soma_heads import SomaParamHead
 from vidihand_v2.archs.vidihand2_arch import (ROPE_MAX_LEN, AmodalHead, Gate, HeatmapReader, ManoHeat, MotionPrecision, Projector,
                                               ReadEvidence, ReadPrecision, Tower)
 from vidihand_v2.archs.wan import VAEEncoder
@@ -24,8 +25,14 @@ HEADS = ("projector", "reader", "mano_heat", "amodal", "evidence", "gate", "tpre
 Window = namedtuple("Window", "start real frames latents lead")
 
 
-def load_model(device="cuda"):
-    return ViDiHandV2(yaml.safe_load((Path(__file__).resolve().parent / "config.yaml").read_text()), device)
+def load_model(device="cuda", soma_head_path=None, soma_lod="mid", soma_data_root=None):
+    return ViDiHandV2(
+        yaml.safe_load((Path(__file__).resolve().parent / "config.yaml").read_text()),
+        device,
+        soma_head_path=soma_head_path,
+        soma_lod=soma_lod,
+        soma_data_root=soma_data_root,
+    )
 
 
 class ViDiHandV2:
@@ -35,7 +42,7 @@ class ViDiHandV2:
     then the five fingertips) and valid [T, 2]; `mano` holds global_orient [T, 2, 1, 3, 3], hand_pose [T, 2, 15, 3, 3] (rotation
     matrices, MANO mean pose included), betas [T, 2, 10], cam_trans [T, 2, 3] and valid; values of hands that are not valid are NaN."""
 
-    def __init__(self, cfg, device):
+    def __init__(self, cfg, device, soma_head_path=None, soma_lod="mid", soma_data_root=None):
         device = torch.device(device)
         if device.type != "cuda":
             raise ValueError("ViDiHand2 runs on CUDA only")
@@ -70,8 +77,17 @@ class ViDiHandV2:
                 module = getattr(self, name)
                 module.load_state_dict(part(heads, f"{name}."), strict=True)
                 setattr(self, name, module.eval().to(self.device))
-            self.mano = ManoModel(device=self.device)
-            self._soma = None
+            self.soma_head = None
+            if soma_head_path is not None:
+                self.mano = None
+                self._soma = None
+                self._get_soma(lod=soma_lod, data_root=soma_data_root)
+                self.soma_head = SomaParamHead(hidden=hidden).to(self.device)
+                self.soma_head.load_state_dict(load_file(str(soma_head_path)), strict=True)
+                self.soma_head = self.soma_head.eval().requires_grad_(False)
+            else:
+                self.mano = ManoModel(device=self.device)
+                self._soma = None
 
     def stream_windows(self, n):
         latents = self.latents
@@ -200,10 +216,22 @@ class ViDiHandV2:
     def solve(self, rec, intr, fps, canvas):
         c, inv, t = self.root_cfg, self.to_mano, len(rec["exists_3d"])
         intr4 = torch.as_tensor(intr, device=self.device)
-        R, L = rec["global_orient"].float(), rec["hand_pose"].float()
-        betas = rec["frame_betas"].median(0).values[None].expand(t, 2, 10).float().mean(0)
-        R, L, betas = self.mano_heat(rec["hand_feat"], rec["shape_tokens"], rec["exists_3d"], R, L, betas)
-        rel = torch.stack([self.rel_joints(betas[s][None].expand(t, -1), R[:, s], L[:, s], s == 1) for s in (0, 1)], 1)
+        soma_direct = None
+        if self.soma_head is not None:
+            soma_pred = self.soma_head(rec["hand_feat"], rec["shape_tokens"], rec["exists_3d"])
+            with tf32(False):
+                rel, soma_rots = self.soma_head.forward_kinematics(self._soma, soma_pred, subset="21")
+            soma_direct = dict(
+                global_orient=soma_rots[:, :, :1],
+                hand_pose=soma_rots[:, :, 1:],
+                pca_pose=soma_pred["pca_pose"],
+                identity=soma_pred["identity"][None].expand(t, -1, -1),
+            )
+        else:
+            R, L = rec["global_orient"].float(), rec["hand_pose"].float()
+            betas = rec["frame_betas"].median(0).values[None].expand(t, 2, 10).float().mean(0)
+            R, L, betas = self.mano_heat(rec["hand_feat"], rec["shape_tokens"], rec["exists_3d"], R, L, betas)
+            rel = torch.stack([self.rel_joints(betas[s][None].expand(t, -1), R[:, s], L[:, s], s == 1) for s in (0, 1)], 1)
 
         scale = torch.tensor([float(canvas[0]), float(canvas[1])], device=self.device)
         mu = rec["joints2d"].float()
@@ -228,7 +256,14 @@ class ViDiHandV2:
         g, part_in = self.gate(rec["joint_feat"][:, :, inv], e, e2)
         joints = fuse(on_rays, rel + root[:, :, None], g[..., None], self.gate.parts, part_in)
         joints = torch.where((joints[..., 2] > 0).all(-1)[..., None, None], joints, torch.full_like(joints, float("nan")))
-        return dict(joints3d=joints, presence=torch.sigmoid(torch.log(e2 / (1 - e2))))
+        out = dict(joints3d=joints, presence=torch.sigmoid(torch.log(e2 / (1 - e2))))
+        if soma_direct is not None:
+            out["soma_global_orient"] = soma_direct["global_orient"]
+            out["soma_hand_pose"] = soma_direct["hand_pose"]
+            out["soma_pca_pose"] = soma_direct["pca_pose"]
+            out["soma_identity"] = soma_direct["identity"]
+            out["soma_cam_trans"] = joints[:, :, 0]
+        return out
 
     def _get_soma(self, lod="mid", data_root=None):
         from utils.soma_hand import SomaHandModel
@@ -261,10 +296,22 @@ class ViDiHandV2:
         ids = np.asarray(sample["source_frame_ids"])
         joint = dict(joints3d=joints, valid=valid, source_frame_ids=ids)
         result = dict(mano=None, joint=joint)
-        if hand_model in ("mano", "both") and fit_mano:
+        if hand_model in ("mano", "both") and fit_mano and self.mano is not None:
             with torch.cuda.device(self.device):
                 result["mano"] = dict(self.mano.joint2mano(joints, valid), source_frame_ids=ids)
-        if hand_model in ("soma", "both"):
+        if self.soma_head is not None and hand_model != "both":
+            hide = lambda value: np.where(valid.reshape(valid.shape + (1,) * (value.ndim - 2)), value, np.nan).astype(np.float32)
+            result["soma"] = dict(
+                global_orient=hide(raw["soma_global_orient"]),
+                hand_pose=hide(raw["soma_hand_pose"]),
+                pca_pose=hide(raw["soma_pca_pose"]),
+                identity=hide(raw["soma_identity"]),
+                cam_trans=hide(raw["soma_cam_trans"]),
+                valid=valid,
+                lod=self._soma.lod,
+                source_frame_ids=ids,
+            )
+        elif hand_model in ("soma", "both"):
             with torch.cuda.device(self.device):
                 soma_model = self._get_soma(lod=soma_lod, data_root=soma_data_root)
                 result["soma"] = dict(soma_model.joint2soma(joints, valid), source_frame_ids=ids)
