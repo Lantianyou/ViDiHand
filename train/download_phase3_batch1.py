@@ -21,6 +21,7 @@ import os
 import shutil
 import sys
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -57,6 +58,13 @@ def urlopen_retry(req: urllib.request.Request, timeout: int = 60, retries: int =
     for attempt in range(retries):
         try:
             return urllib.request.urlopen(req, timeout=timeout)
+        except urllib.error.HTTPError as e:
+            # 4xx errors (403/404) are deterministic; fail fast without wasting retry sleeps
+            if 400 <= e.code < 500:
+                raise
+            last_err = e
+            if attempt + 1 < retries:
+                time.sleep(2.0 * (attempt + 1))
         except Exception as e:
             last_err = e
             if attempt + 1 < retries:
@@ -313,32 +321,38 @@ def download_human1m(api: HfApi, out_root: Path, cap_gb: float):
             break
         prefix = f"release-staging/oss_100k_v1/vendors/{vendor_id}/{batch_id}/v0/shard_00"
         try:
-            # Query /meta (small) and /data/chunk-000 (small) separately to avoid 1000-item truncation
-            with urlopen_retry(urllib.request.Request(f"{tree_base}/{prefix}/meta", headers=headers), timeout=30) as resp:
-                meta_items = [it for it in json.loads(resp.read().decode()) if it.get("type") == "file"]
             info_req = urllib.request.Request(f"{bucket_base}/{prefix}/meta/info.json", headers=headers)
             with urlopen_retry(info_req, timeout=30) as resp:
                 info_json = json.loads(resp.read().decode())
+            with urlopen_retry(urllib.request.Request(f"{tree_base}/{prefix}/meta", headers=headers), timeout=30) as resp:
+                meta_items = [it for it in json.loads(resp.read().decode()) if it.get("type") == "file"]
         except Exception as e:
-            print(f"    skip {vendor_id}/{batch_id}: {e}", flush=True)
+            print(f"    skip {vendor_id[:16]}/{batch_id[:16]}: {e}", flush=True)
             continue
 
         cam_keys = [k for k, v in info_json.get("features", {}).items() if isinstance(v, dict) and v.get("dtype") == "video"]
         if not cam_keys:
             continue
 
-        rel_paths = [it["path"] for it in meta_items]
+        # Keep essential metadata (<= 50MB) + chunk-000/file-000 parquet & video streams
+        rel_paths = [it["path"] for it in meta_items if int(it.get("size", 0)) <= 200 * 1024 * 1024]
         rel_paths.append(f"{prefix}/data/chunk-000/file-000.parquet")
         for ck in cam_keys:
             rel_paths.append(f"{prefix}/videos/{ck}/chunk-000/file-000.mp4")
 
-        # HEAD-check sizes for the data + video files so we respect the hard byte cap BEFORE downloading
+        # HEAD-check sizes for data + video files so we respect the hard byte cap BEFORE downloading
+        meta_size_map = {it["path"]: int(it.get("size", 0)) for it in meta_items}
         est_need = 0
         valid_paths: list[tuple[str, int | None]] = []
         for rp in rel_paths:
             dst = ds_dir / "bucket" / rp
             if dst.exists() and dst.stat().st_size > 0:
                 valid_paths.append((rp, dst.stat().st_size))
+                continue
+            if rp in meta_size_map:
+                sz = meta_size_map[rp]
+                valid_paths.append((rp, sz))
+                est_need += sz
                 continue
             try:
                 hreq = urllib.request.Request(f"{bucket_base}/{rp}", headers=headers, method="HEAD")
@@ -349,7 +363,6 @@ def download_human1m(api: HfApi, out_root: Path, cap_gb: float):
                     if sz:
                         est_need += sz
             except Exception:
-                # Some shards may not have chunk-000/file-000 for every camera; skip missing optional streams
                 pass
 
         if not any(rp.endswith(".mp4") for rp, _ in valid_paths):
