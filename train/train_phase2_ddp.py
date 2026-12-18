@@ -496,7 +496,11 @@ def main():
             flush=True,
         )
 
-    model = DDP(raw_model, device_ids=[local_rank], output_device=local_rank, find_unused_parameters=False) if world_size > 1 else raw_model
+    model = (
+        DDP(raw_model, device_ids=[local_rank], output_device=local_rank, broadcast_buffers=False, static_graph=True)
+        if world_size > 1
+        else raw_model
+    )
 
     optimizer = torch.optim.AdamW(
         [
