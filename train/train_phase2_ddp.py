@@ -468,8 +468,20 @@ def main():
     if not train_paths:
         raise RuntimeError(f"No training latent files found under {args.latent_dir}")
 
+    # Resolve SOMA-X assets directory once on rank 0 so 8 DDP ranks never hammer HF Hub simultaneously.
+    from soma import get_assets_dir
+
+    if rank == 0:
+        soma_root_str = str(get_assets_dir())
+    else:
+        soma_root_str = ""
+    if is_dist():
+        obj = [soma_root_str]
+        dist.broadcast_object_list(obj, src=0)
+        soma_root_str = obj[0]
+
     # Pure PyTorch skinning mode avoids Warp CUDA allocator conflicts under multi-GPU DDP.
-    soma_model = SomaHandModel(device=device, lod="low", mode="torch", apply_correctives=False)
+    soma_model = SomaHandModel(device=device, lod="low", mode="torch", apply_correctives=False, data_root=soma_root_str)
     raw_model = Phase2Model(cfg, device=device, ar_rollout=args.ar_rollout)
     raw_model.load_phase2_weights(
         soma_head_path=args.init_soma_head,

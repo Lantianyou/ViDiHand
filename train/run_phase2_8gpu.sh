@@ -32,7 +32,7 @@ done
 echo "Total cached latent clips: $(find "$LATENT_DIR" -name '*.pt' | wc -l)"
 
 echo "=== [2/4] Stage 2a: 8-GPU DDP Joint Fine-Tuning (Tower LoRA + Projector + SomaParamHead, ${STEPS_2A} steps) ==="
-.venv/bin/python -m torch.distributed.run --nproc_per_node="$NUM_GPUS" --master_port="$MASTER_PORT" \
+HF_HUB_OFFLINE=1 .venv/bin/python -m torch.distributed.run --nproc_per_node="$NUM_GPUS" --master_port="$MASTER_PORT" \
   train/train_phase2_ddp.py \
   --latent-dir "$LATENT_DIR" \
   --datasets $DATASETS \
@@ -43,7 +43,7 @@ echo "=== [2/4] Stage 2a: 8-GPU DDP Joint Fine-Tuning (Tower LoRA + Projector + 
   2>&1 | tee "$OUT_DIR_2A/train.log"
 
 echo "=== [3/4] Stage 2b: 8-GPU DDP Autoregressive Rollout Fine-Tuning (${STEPS_2B} steps) ==="
-.venv/bin/python -m torch.distributed.run --nproc_per_node="$NUM_GPUS" --master_port="$((MASTER_PORT + 1))" \
+HF_HUB_OFFLINE=1 .venv/bin/python -m torch.distributed.run --nproc_per_node="$NUM_GPUS" --master_port="$((MASTER_PORT + 1))" \
   train/train_phase2_ddp.py \
   --latent-dir "$LATENT_DIR" \
   --datasets $DATASETS \
