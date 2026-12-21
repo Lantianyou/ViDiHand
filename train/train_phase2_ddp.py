@@ -251,6 +251,62 @@ def sample_window(clip: dict, max_latents: int, rng: random.Random, force_start:
     )
 
 
+def estimate_root_from_2d(
+    rel: torch.Tensor,
+    uv_px: torch.Tensor,
+    intr4: torch.Tensor,
+    valid: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Differentiably estimate camera-space wrist translation from 2D rays.
+
+    For each joint, ``T_x - q_x T_z = q_x r_z - r_x`` and
+    ``T_y - q_y T_z = q_y r_z - r_y``. Solving the stacked linear system
+    provides a metric-depth constraint without calling the CPU root solver.
+    """
+    fx = intr4[:, None, None, 0].clamp_min(1e-6)
+    fy = intr4[:, None, None, 1].clamp_min(1e-6)
+    cx = intr4[:, None, None, 2]
+    cy = intr4[:, None, None, 3]
+    qx = (uv_px[..., 0] - cx) / fx
+    qy = (uv_px[..., 1] - cy) / fy
+    rx, ry, rz = rel.unbind(-1)
+    one = torch.ones_like(qx)
+    zero = torch.zeros_like(qx)
+    ax = torch.stack((one, zero, -qx), dim=-1)
+    ay = torch.stack((zero, one, -qy), dim=-1)
+    bx = qx * rz - rx
+    by = qy * rz - ry
+    a = torch.cat((ax, ay), dim=-2)
+    b = torch.cat((bx, by), dim=-1)
+    row_valid = valid[..., None].expand_as(qx)
+    row_valid = torch.cat((row_valid, row_valid), dim=-1)
+    row_valid &= torch.isfinite(a).all(-1) & torch.isfinite(b)
+    weight = row_valid.to(rel.dtype)
+    a = torch.nan_to_num(a, nan=0.0, posinf=0.0, neginf=0.0)
+    b = torch.nan_to_num(b, nan=0.0, posinf=0.0, neginf=0.0)
+    aw = a * weight[..., None]
+    lhs = torch.einsum("...ji,...jk->...ik", a, aw)
+    rhs = torch.einsum("...ji,...j->...i", a, weight * b)
+    reg = torch.diag(torch.as_tensor((1e-6, 1e-6, 1e-5), dtype=rel.dtype, device=rel.device))
+    translation = torch.linalg.solve(lhs + reg, rhs.unsqueeze(-1)).squeeze(-1)
+    enough = row_valid[..., : qx.shape[-1]].sum(-1) >= 3
+    return translation, enough
+
+
+def focal_bce_with_logits(
+    logits: torch.Tensor,
+    target: torch.Tensor,
+    pos_weight: float = 1.0,
+    gamma: float = 0.0,
+) -> torch.Tensor:
+    """Class-weighted focal BCE for the 2D/3D presence heads."""
+    pw = logits.new_tensor(float(pos_weight)).clamp_min(1.0)
+    bce = F.binary_cross_entropy_with_logits(logits.float(), target.float(), reduction="none", pos_weight=pw)
+    prob = torch.sigmoid(logits.float())
+    pt = prob * target.float() + (1.0 - prob) * (1.0 - target.float())
+    return (bce * (1.0 - pt).clamp_min(0.0).pow(float(gamma))).mean()
+
+
 def compute_phase2_loss(out, win, soma_model, bone_c, bone_p, joint_weights, openpose_idx, args, device):
     gt = win["gt_joints21"].to(device)  # [T, 2, 21, 3] MANO order
     valid = win["gt_valid"].to(device)  # [T, 2] bool
@@ -298,11 +354,27 @@ def compute_phase2_loss(out, win, soma_model, bone_c, bone_p, joint_weights, ope
     v_lat = valid[lat_ids].float()
     loss_aux3d = (F.smooth_l1_loss(out["rootrel_lat"].float() * 1000.0, gt_lat_op * 1000.0, beta=5.0, reduction="none").mean(dim=(-1, -2)) * v_lat).sum() / v_lat.sum().clamp_min(1.0)
 
-    # 4. Presence BCE loss
+    # 4. Camera-space root/depth constraint. The inference root solver is not
+    # differentiable, so supervise a differentiable least-squares translation.
+    gt_2d_mano = gt_2d[..., torch.argsort(openpose_idx), :]
+    root_t, root_enough = estimate_root_from_2d(
+        pred_rel,
+        gt_2d_mano * torch.tensor((w_px, h_px), dtype=gt_2d.dtype, device=device),
+        intr_f,
+        valid,
+    )
+    pred_cam = pred_rel + root_t.unsqueeze(-2)
+    gt_cam = torch.nan_to_num(gt.float(), nan=0.0)
+    cam_per_joint = F.smooth_l1_loss(pred_cam.float() * 1000.0, gt_cam * 1000.0, beta=5.0, reduction="none").mean(-1)
+    cam_per_hand = cam_per_joint.mean(-1)
+    cam_mask = valid.float() * root_enough.float()
+    loss_cam = (cam_per_hand * cam_mask).sum() / cam_mask.sum().clamp_min(1.0)
+
+    # 5. Presence loss with optional positive weighting and focal modulation.
     v_f = valid.float()
     loss_exist = 0.5 * (
-        F.binary_cross_entropy_with_logits(out["exists_2d_logits"].float(), v_f)
-        + F.binary_cross_entropy_with_logits(out["exists_3d_logits"].float(), v_f)
+        focal_bce_with_logits(out["exists_2d_logits"], v_f, args.exist_pos_weight, args.exist_focal_gamma)
+        + focal_bce_with_logits(out["exists_3d_logits"], v_f, args.exist_pos_weight, args.exist_focal_gamma)
     )
 
     total = (
@@ -314,6 +386,7 @@ def compute_phase2_loss(out, win, soma_model, bone_c, bone_p, joint_weights, ope
         + args.w_id * id_reg
         + args.w_2d * loss_2d
         + args.w_aux3d * loss_aux3d
+        + args.w_cam * loss_cam
         + args.w_exist * loss_exist
     )
     return total, dict(
@@ -322,6 +395,8 @@ def compute_phase2_loss(out, win, soma_model, bone_c, bone_p, joint_weights, ope
         bone=float(bone_loss.item()),
         loss2d=float(loss_2d.item()),
         aux3d=float(loss_aux3d.item()),
+        cam=float(loss_cam.item()),
+        exist=float(loss_exist.item()),
     )
 
 
@@ -449,7 +524,13 @@ def main():
     parser.add_argument("--w-id", type=float, default=0.05)
     parser.add_argument("--w-2d", type=float, default=25.0)
     parser.add_argument("--w-aux3d", type=float, default=0.25)
+    parser.add_argument("--w-cam", type=float, default=0.0,
+                        help="Weight for differentiable camera-space root/depth loss")
     parser.add_argument("--w-exist", type=float, default=0.5)
+    parser.add_argument("--exist-pos-weight", type=float, default=1.0,
+                        help="Positive-class weight for presence BCE")
+    parser.add_argument("--exist-focal-gamma", type=float, default=0.0,
+                        help="Focal gamma for presence loss")
     parser.add_argument("--ar-rollout", action="store_true", help="Enable Stage 2b 2-window causal KV-cache rollout training")
     parser.add_argument("--eval-max-clips", type=int, default=60)
     parser.add_argument("--seed", type=int, default=42)
@@ -619,10 +700,13 @@ def main():
             mean_j = float(np.mean([r["joint"] for r in recent]))
             mean_b = float(np.mean([r["bone"] for r in recent]))
             mean_2d = float(np.mean([r["loss2d"] for r in recent]))
+            mean_cam = float(np.mean([r["cam"] for r in recent]))
+            mean_exist = float(np.mean([r["exist"] for r in recent]))
             vram = torch.cuda.max_memory_allocated(device) / (1024 ** 3)
             print(
                 f"[step {step:05d}/{args.steps} | {elapsed:6.1f}s | {elapsed/step:.2f}s/it | vram={vram:.1f}GB | lr_lora={scheduler.get_last_lr()[0]:.2e}] "
-                f"loss={mean_l:.2f} j={mean_j:.2f}mm bone={mean_b:.2f}mm 2d={mean_2d:.4f}",
+                f"loss={mean_l:.2f} j={mean_j:.2f}mm bone={mean_b:.2f}mm "
+                f"2d={mean_2d:.4f} cam={mean_cam:.2f}mm exist={mean_exist:.4f}",
                 flush=True,
             )
             recent.clear()

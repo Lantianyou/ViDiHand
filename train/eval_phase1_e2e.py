@@ -51,8 +51,13 @@ def main():
     cam_err = np.linalg.norm(js - jm, axis=-1) * 1000.0
     w_err = np.linalg.norm((js - js[:, :1]) - (jm - jm[:, :1]), axis=-1) * 1000.0
     pa_err = np.linalg.norm(procrustes_align(js, jm) - jm, axis=-1) * 1000.0
+    root_xyz_err = np.linalg.norm(js[:, :1] - jm[:, :1], axis=-1) * 1000.0
+    root_z_err = np.abs(js[:, 0, 2] - jm[:, 0, 2]) * 1000.0
     print(f"Zero-MANO ViDiHand2 (SOMA-X) vs Original ViDiHand2 (MANO) on {args.video.name} ({len(js)} valid hands):")
+    print("  Note: these are differences between two predictions, not errors against dataset ground truth.")
     print(f"  Camera-space MPJPE diff : {cam_err.mean():.2f} mm")
+    print(f"  Wrist root XYZ diff     : {root_xyz_err.mean():.2f} mm")
+    print(f"  Wrist root Z diff       : {root_z_err.mean():.2f} mm")
     print(f"  Wrist-rel W-MPJPE diff  : {w_err.mean():.2f} mm")
     print(f"  Procrustes PA-MPJPE diff: {pa_err.mean():.2f} mm")
 
