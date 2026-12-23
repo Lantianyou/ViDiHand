@@ -11,6 +11,7 @@
 <a href="https://vidihand.github.io/"><img src='https://img.shields.io/badge/Project-Page-green.svg'></a>
 <a href="https://huggingface.co/spaces/WANG-XIXI/ViDiHand2"><img src='https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-Demo-yellow'></a>
 <a href="https://huggingface.co/WANG-XIXI/ViDiHand"><img src='https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-Checkpoints-yellow'></a>
+<a href="https://huggingface.co/lantianyou/ViDiHand2-SOMA"><img src='https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-SOMA--X%20Head-blue'></a>
 </p>
 
 <div align="center">
@@ -19,7 +20,7 @@
 
 ## Latest News
 
-- **[2026-12]** **ViDiHand2-SOMA (M11-A)** is released: a lightweight (`1.66M` params / `6.4 MB`) native **SOMA-X 25-joint** parametric hand head on top of frozen ViDiHand2, achieving **`20.40 mm`** Fused / **`20.62 mm`** Strict-FK Bench-3 camera-space error on full 120-video EgoHandBench with **zero MANO dependency at inference**. Weights: [GitHub Release `v0.1.0-soma-m11a`](https://github.com/Lantianyou/ViDiHand/releases/tag/v0.1.0-soma-m11a).
+- **[2026-12]** **ViDiHand2-SOMA (M11-A)** is released: a lightweight (`1.66M` params / `6.4 MB`) native **SOMA-X 25-joint** parametric hand head on top of frozen ViDiHand2, achieving **`20.40 mm`** Fused / **`20.62 mm`** Strict-FK Bench-3 camera-space error on full 120-video EgoHandBench with **zero MANO dependency at inference**. Weights: [🤗 `lantianyou/ViDiHand2-SOMA`](https://huggingface.co/lantianyou/ViDiHand2-SOMA) · [GitHub Release `v0.1.0-soma-m11a`](https://github.com/Lantianyou/ViDiHand/releases/tag/v0.1.0-soma-m11a).
 - **[2026-11]** ViDiHand2 is released. <a href="https://arxiv.org/abs/2611.30597"><img src='https://img.shields.io/badge/arXiv-2611.30597-b31b1b.svg'></a> <a href="https://vidihand2.github.io/"><img src='https://img.shields.io/badge/Project-Page-green.svg'></a>
 
 ## Installation
@@ -92,11 +93,11 @@ Evaluated on the full **120-video / 81,962-frame** official EgoHandBench test pr
 
 ## Checkpoints
 
-The weights download automatically into `checkpoints/` on first use. [GitHub Release `v0.1.0-soma-m11a`](https://github.com/Lantianyou/ViDiHand/releases/tag/v0.1.0-soma-m11a) hosts **only** the `6.4 MB` native SOMA-25 head weights; upstream ViDiHand2 backbone weights are downloaded directly from `WANG-XIXI/ViDiHand`.
+The weights download automatically into `checkpoints/` on first use. [`lantianyou/ViDiHand2-SOMA`](https://huggingface.co/lantianyou/ViDiHand2-SOMA) (and its [GitHub Release mirror](https://github.com/Lantianyou/ViDiHand/releases/tag/v0.1.0-soma-m11a)) host **only** the `6.4 MB` native SOMA-25 head weights; upstream ViDiHand2 backbone weights are downloaded directly from `WANG-XIXI/ViDiHand`.
 
 | Model | Size | Weights |
 |---|---|---|
-| **ViDiHand2-SOMA (M11-A SOMA-25 Head)** | `6.4 MB` | [GitHub Release (`v0.1.0-soma-m11a`)](https://github.com/Lantianyou/ViDiHand/releases/tag/v0.1.0-soma-m11a) |
+| **ViDiHand2-SOMA (M11-A SOMA-25 Head)** | `6.4 MB` | [🤗 Hugging Face](https://huggingface.co/lantianyou/ViDiHand2-SOMA) · [GitHub Release](https://github.com/Lantianyou/ViDiHand/releases/tag/v0.1.0-soma-m11a) |
 | ViDiHand2 (Upstream Backbone) | `6.1 GB` | [🤗 Hugging Face](https://huggingface.co/WANG-XIXI/ViDiHand/tree/main/vidihand_v2) |
 | ViDiHand | — | [🤗 Hugging Face](https://huggingface.co/WANG-XIXI/ViDiHand/tree/main/vidihand_v1) |
 

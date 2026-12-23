@@ -21,8 +21,9 @@ HUB_FILES = {  # the checkpoints that download on first use: name in checkpoints
     "mano/MANO_RIGHT.pkl": ("WANG-XIXI/EgoHandBench", "dataset", "baselines/wilor/official/checkpoints/mano/MANO_RIGHT.pkl"),
     **{f"{model}/{name}": ("WANG-XIXI/ViDiHand", "model", f"{model}/{name}")
        for model in ("vidihand_v1", "vidihand_v2") for name in ("vdm.safetensors", "projector.safetensors")},
+    "vidihand_v2/soma_head_m11a.safetensors": ("lantianyou/ViDiHand2-SOMA", "model", "vidihand_v2/soma_head_m11a.safetensors"),
 }
-URL_FILES = {  # direct-URL checkpoints (e.g. GitHub Releases) that download on first use
+URL_FILES = {  # direct-URL mirrors (e.g. GitHub Releases) used if HUB_FILES is absent or unreachable
     "vidihand_v2/soma_head_m11a.safetensors":
         "https://github.com/Lantianyou/ViDiHand/releases/download/v0.1.0-soma-m11a/soma_head_m11a.safetensors",
 }
@@ -36,10 +37,15 @@ def checkpoint(name):
             raise FileNotFoundError(f"{path} is missing: download it (see the README) and put it there")
         path.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix=".download_", dir=CHECKPOINTS) as staging:
+            downloaded = None
             if name in HUB_FILES:
                 repo, kind, remote = HUB_FILES[name]
-                downloaded = hf_hub_download(repo, remote, repo_type=kind, local_dir=staging)
-            else:
+                try:
+                    downloaded = hf_hub_download(repo, remote, repo_type=kind, local_dir=staging)
+                except Exception:
+                    if name not in URL_FILES:
+                        raise
+            if downloaded is None:
                 downloaded = os.path.join(staging, path.name)
                 urllib.request.urlretrieve(URL_FILES[name], downloaded)
             os.replace(downloaded, path)
