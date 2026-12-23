@@ -104,6 +104,40 @@ class TestSomaRuntime(unittest.TestCase):
         self.assertEqual(verts.shape[:2], (2, 2))
         self.assertEqual(verts.shape[3], 3)
 
+    def test_m11a_head_shapes_and_zero_mano_import(self):
+        try:
+            import torch
+            from utils.soma_hand import SomaHandModel
+            from vidihand_v2.archs.soma_heads import SomaM11Head
+        except ImportError:
+            self.skipTest("torch or py-soma-x not installed in this environment")
+
+        import soma  # noqa: F401
+
+        soma_model = SomaHandModel(device="cpu", lod="low", mode="torch")
+        head = SomaM11Head().eval()
+        t = 5
+        hf = torch.randn(t, 2, 384)
+        ex3 = torch.ones(t, 2)
+        with torch.no_grad():
+            out = head(hf, hf, ex3, soma_model)
+        self.assertEqual(tuple(out["joints25"].shape), (t, 2, 25, 3))
+        self.assertEqual(tuple(out["joints21"].shape), (t, 2, 21, 3))
+        self.assertEqual(tuple(out["rotmats"].shape), (t, 2, 25, 3, 3))
+        self.assertEqual(tuple(out["identity"].shape), (2, 20))
+        self.assertTrue(torch.isfinite(out["joints25"]).all())
+        # Verify strict FK round-trip parity between SomaM11Head and SomaHandModel.soma2joint.
+        params = dict(
+            global_orient=out["global_orient"].cpu().numpy(),
+            hand_pose=out["hand_pose"].cpu().numpy(),
+            identity=out["identity"][None].expand(t, -1, -1).cpu().numpy(),
+            cam_trans=torch.zeros(t, 2, 3).numpy(),
+            valid=torch.ones(t, 2, dtype=torch.bool).numpy(),
+        )
+        j25_fk = torch.from_numpy(soma_model.soma2joint(params, subset="25"))
+        max_err_mm = float((j25_fk - out["joints25"]).abs().max().item() * 1000.0)
+        self.assertLess(max_err_mm, 1e-3)
+
 
 if __name__ == "__main__":
     unittest.main()

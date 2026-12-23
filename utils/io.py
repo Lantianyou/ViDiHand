@@ -4,11 +4,11 @@ import itertools
 import json
 import os
 import tempfile
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 
-import cv2
 import imageio_ffmpeg
 import numpy as np
 import torch
@@ -22,18 +22,27 @@ HUB_FILES = {  # the checkpoints that download on first use: name in checkpoints
     **{f"{model}/{name}": ("WANG-XIXI/ViDiHand", "model", f"{model}/{name}")
        for model in ("vidihand_v1", "vidihand_v2") for name in ("vdm.safetensors", "projector.safetensors")},
 }
+URL_FILES = {  # direct-URL checkpoints (e.g. GitHub Releases) that download on first use
+    "vidihand_v2/soma_head_m11a.safetensors":
+        "https://github.com/Lantianyou/ViDiHand/releases/download/v0.1.0-soma-m11a/soma_head_m11a.safetensors",
+}
 
 
 def checkpoint(name):
-    """The path of checkpoints/<name>, downloaded first if it is missing and listed in HUB_FILES."""
+    """The path of checkpoints/<name>, downloaded first if it is missing and listed in HUB_FILES or URL_FILES."""
     path = CHECKPOINTS / name
     if not path.is_file():
-        if name not in HUB_FILES:
+        if name not in HUB_FILES and name not in URL_FILES:
             raise FileNotFoundError(f"{path} is missing: download it (see the README) and put it there")
         path.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix=".download_", dir=CHECKPOINTS) as staging:
-            repo, kind, remote = HUB_FILES[name]
-            os.replace(hf_hub_download(repo, remote, repo_type=kind, local_dir=staging), path)
+            if name in HUB_FILES:
+                repo, kind, remote = HUB_FILES[name]
+                downloaded = hf_hub_download(repo, remote, repo_type=kind, local_dir=staging)
+            else:
+                downloaded = os.path.join(staging, path.name)
+                urllib.request.urlretrieve(URL_FILES[name], downloaded)
+            os.replace(downloaded, path)
     return path
 
 
@@ -146,6 +155,8 @@ def model_size(width, height, short=480):
 
 def resize(video, K, size):
     """Frames resized to `size` (area filter when shrinking) and the intrinsics mapped to it (pixel centres preserved)."""
+    import cv2
+
     K = per_frame(K, len(video))
     height, width = video.shape[1:3]
     if (width, height) == tuple(size):

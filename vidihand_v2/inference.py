@@ -15,7 +15,7 @@ from utils.io import checkpoint, model_size, resize as resize_video, tf32
 from utils.mano import MIRROR, ManoModel
 from vidihand_v2.archs.arch_utils import (assemble_reads, depth_pairs, depth_roots, fuse, motion_cues, ray_joints, read_consistency, read_cues,
                                     read_moments, read_stats, solve_roots)
-from vidihand_v2.archs.soma_heads import SomaParamHead
+from vidihand_v2.archs.soma_heads import SomaM11Head, load_soma_head
 from vidihand_v2.archs.vidihand2_arch import (ROPE_MAX_LEN, AmodalHead, Gate, HeatmapReader, ManoHeat, MotionPrecision, Projector,
                                               ReadEvidence, ReadPrecision, Tower)
 from vidihand_v2.archs.wan import VAEEncoder
@@ -25,8 +25,12 @@ HEADS = ("projector", "reader", "mano_heat", "amodal", "evidence", "gate", "tpre
 Window = namedtuple("Window", "start real frames latents lead")
 
 
-def load_model(device="cuda", soma_head_path=None, soma_lod="mid", soma_data_root=None,
+def load_model(device="cuda", hand_model=None, soma_head_path=None, soma_lod="mid", soma_data_root=None,
                tower_lora_path=None, projector_path=None):
+    """Build ViDiHand2. Pass `hand_model="soma"` to auto-download and run the M11-A native SOMA-X 25-joint head
+    (zero MANO dependency at inference), or pass `soma_head_path` for a local checkpoint."""
+    if soma_head_path is None and hand_model == "soma":
+        soma_head_path = checkpoint("vidihand_v2/soma_head_m11a.safetensors")
     return ViDiHandV2(
         yaml.safe_load((Path(__file__).resolve().parent / "config.yaml").read_text()),
         device,
@@ -94,9 +98,7 @@ class ViDiHandV2:
                 self.mano = None
                 self._soma = None
                 self._get_soma(lod=soma_lod, data_root=soma_data_root)
-                self.soma_head = SomaParamHead(hidden=hidden).to(self.device)
-                self.soma_head.load_state_dict(load_file(str(soma_head_path)), strict=True)
-                self.soma_head = self.soma_head.eval().requires_grad_(False)
+                self.soma_head = load_soma_head(soma_head_path, self.device, hidden=hidden)
             else:
                 self.mano = ManoModel(device=self.device)
                 self._soma = None
@@ -230,15 +232,29 @@ class ViDiHandV2:
         intr4 = torch.as_tensor(intr, device=self.device)
         soma_direct = None
         if self.soma_head is not None:
-            soma_pred = self.soma_head(rec["hand_feat"], rec["shape_tokens"], rec["exists_3d"])
-            with tf32(False):
-                rel, soma_rots = self.soma_head.forward_kinematics(self._soma, soma_pred, subset="21")
-            soma_direct = dict(
-                global_orient=soma_rots[:, :, :1],
-                hand_pose=soma_rots[:, :, 1:],
-                pca_pose=soma_pred["pca_pose"],
-                identity=soma_pred["identity"][None].expand(t, -1, -1),
-            )
+            if isinstance(self.soma_head, SomaM11Head):
+                with tf32(False):
+                    soma_pred = self.soma_head(rec["hand_feat"], rec["shape_tokens"], rec["exists_3d"], self._soma)
+                rel = soma_pred["joints21"]
+                soma_direct = dict(
+                    global_orient=soma_pred["global_orient"],
+                    hand_pose=soma_pred["hand_pose"],
+                    pca_pose=soma_pred["pca_pose"],
+                    identity=soma_pred["identity"][None].expand(t, -1, -1),
+                    rel25=soma_pred["joints25"],
+                )
+            else:
+                soma_pred = self.soma_head(rec["hand_feat"], rec["shape_tokens"], rec["exists_3d"])
+                with tf32(False):
+                    rel, soma_rots = self.soma_head.forward_kinematics(self._soma, soma_pred, subset="21")
+                    rel25, _ = self.soma_head.forward_kinematics(self._soma, soma_pred, subset="25")
+                soma_direct = dict(
+                    global_orient=soma_rots[:, :, :1],
+                    hand_pose=soma_rots[:, :, 1:],
+                    pca_pose=soma_pred["pca_pose"],
+                    identity=soma_pred["identity"][None].expand(t, -1, -1),
+                    rel25=rel25,
+                )
         else:
             R, L = rec["global_orient"].float(), rec["hand_pose"].float()
             betas = rec["frame_betas"].median(0).values[None].expand(t, 2, 10).float().mean(0)
@@ -270,11 +286,14 @@ class ViDiHandV2:
         joints = torch.where((joints[..., 2] > 0).all(-1)[..., None, None], joints, torch.full_like(joints, float("nan")))
         out = dict(joints3d=joints, presence=torch.sigmoid(torch.log(e2 / (1 - e2))))
         if soma_direct is not None:
+            soma_joints25 = soma_direct["rel25"] + root[:, :, None]
+            soma_joints25 = torch.where((soma_joints25[..., 2] > 0).all(-1)[..., None, None], soma_joints25, torch.full_like(soma_joints25, float("nan")))
             out["soma_global_orient"] = soma_direct["global_orient"]
             out["soma_hand_pose"] = soma_direct["hand_pose"]
             out["soma_pca_pose"] = soma_direct["pca_pose"]
             out["soma_identity"] = soma_direct["identity"]
-            out["soma_cam_trans"] = joints[:, :, 0]
+            out["soma_cam_trans"] = root
+            out["soma_joints25"] = soma_joints25
         return out
 
     def _get_soma(self, lod="mid", data_root=None):
@@ -312,14 +331,16 @@ class ViDiHandV2:
             with torch.cuda.device(self.device):
                 result["mano"] = dict(self.mano.joint2mano(joints, valid), source_frame_ids=ids)
         if self.soma_head is not None and hand_model != "both":
-            hide = lambda value: np.where(valid.reshape(valid.shape + (1,) * (value.ndim - 2)), value, np.nan).astype(np.float32)
+            soma_valid = valid & np.isfinite(raw["soma_cam_trans"]).all(-1) & np.isfinite(raw["soma_joints25"]).all((-1, -2))
+            hide = lambda value: np.where(soma_valid.reshape(soma_valid.shape + (1,) * (value.ndim - 2)), value, np.nan).astype(np.float32)
             result["soma"] = dict(
                 global_orient=hide(raw["soma_global_orient"]),
                 hand_pose=hide(raw["soma_hand_pose"]),
                 pca_pose=hide(raw["soma_pca_pose"]),
                 identity=hide(raw["soma_identity"]),
                 cam_trans=hide(raw["soma_cam_trans"]),
-                valid=valid,
+                joints25=hide(raw["soma_joints25"]),
+                valid=soma_valid,
                 lod=self._soma.lod,
                 source_frame_ids=ids,
             )

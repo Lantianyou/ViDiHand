@@ -5,7 +5,6 @@ import io
 import math
 
 import numpy as np
-import smplx
 import torch
 from scipy.spatial.transform import Rotation
 from tqdm import tqdm
@@ -82,6 +81,8 @@ class ManoModel:
     openpose = (0, 13, 14, 15, 16, 1, 2, 3, 17, 4, 5, 6, 18, 10, 11, 12, 19, 7, 8, 9, 20)  # the MANO index of each OpenPose joint
 
     def __init__(self, device=None):
+        import smplx
+
         self.device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
         with contextlib.redirect_stdout(io.StringIO()):  # smplx prints a warning about the 10 shape coefficients MANO has
             self.layer = smplx.MANOLayer(str(checkpoint("mano/MANO_RIGHT.pkl").parent), is_rhand=True, use_pca=False)

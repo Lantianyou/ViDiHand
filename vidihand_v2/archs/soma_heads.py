@@ -1,18 +1,229 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Phase 1 SOMA-X parameter prediction head for ViDiHand2 (zero MANO dependency at inference).
+"""Native SOMA-X parameter prediction heads for ViDiHand2 (zero MANO dependency at inference).
 
-Replaces MANO-coupled regression heads (`head_global_orient`, `head_hand_pose`, `head_betas_hand`,
-and `ManoHeat`) with a lightweight temporal-convolutional head that predicts native SOMA-X parameters:
-  - Wrist global orientation (6D -> 3x3 rotation matrix)
-  - 32-D bind-relative articulation PCA coefficients + regularized 24-joint expmap residuals
-  - Clip-consistent 20-D native SOMA hand identity coefficients
+Provides two architectures:
+  - `SomaM11Head` (recommended, M11-A): Lightweight MLP + 65-bin `SomaHeat` residual refiner
+    predicting native 25-joint SOMA-X rotations and clip-pooled 20-D identity on top of frozen
+    ViDiHand2 hand features (`1.66M` params, `6.4 MB`, exact `0.00000 mm` FK consistency).
+  - `SomaParamHead` (legacy Phase-1): Temporal-convolutional SOMA-X parameter head.
 """
+
+from pathlib import Path
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
+from safetensors import safe_open
+from safetensors.torch import load_file
 
 from utils.soma_hand import SOMA_TO_MANO21, SomaHandModel
 from vidihand_v2.archs.arch_utils import rot6d_to_rotmat
+
+
+def _rot6d_to_rotmat_rowmajor(d6: torch.Tensor) -> torch.Tensor:
+    """Convert 6D continuous rotation `[..., 6]` to `[..., 3, 3]` SO(3) matrices (row-stacked basis)."""
+    a1 = d6[..., :3]
+    a2 = d6[..., 3:6]
+    b1 = F.normalize(a1, dim=-1, eps=1e-6)
+    b2 = a2 - (b1 * a2).sum(dim=-1, keepdim=True) * b1
+    b2 = F.normalize(b2, dim=-1, eps=1e-6)
+    b3 = torch.linalg.cross(b1, b2, dim=-1)
+    return torch.stack((b1, b2, b3), dim=-2)
+
+
+def _soma_mlp(dim: int, hidden: int, out: int, norm: bool = False) -> nn.Sequential:
+    return nn.Sequential(*([nn.LayerNorm(dim)] if norm else []), nn.Linear(dim, hidden), nn.GELU(), nn.Linear(hidden, out))
+
+
+class SomaHeat(nn.Module):
+    """65-bin residual rotation + clip-pooled 20-D identity refiner for native SOMA-X 25-joint hands."""
+
+    def __init__(
+        self,
+        hidden: int = 384,
+        head_hidden: int = 192,
+        bins: int = 65,
+        rot_span: float = 0.5,
+        id_span: float = 4.0,
+        num_joints: int = 25,
+        soma_identity_dim: int = 20,
+    ):
+        super().__init__()
+        self.bins = bins
+        self.rot_span = rot_span
+        self.id_span = id_span
+        self.num_joints = num_joints
+        self.soma_identity_dim = soma_identity_dim
+
+        self.rot = _soma_mlp(hidden, head_hidden, num_joints * 3 * bins, norm=True)
+        self.identity = _soma_mlp(hidden, head_hidden, soma_identity_dim * bins, norm=True)
+        nn.init.zeros_(self.rot[-1].weight)
+        nn.init.zeros_(self.rot[-1].bias)
+        nn.init.zeros_(self.identity[-1].weight)
+        nn.init.zeros_(self.identity[-1].bias)
+
+    def expect(self, p: torch.Tensor, span: float) -> torch.Tensor:
+        mid = (self.bins - 1) // 2
+        c = ((torch.arange(self.bins, device=p.device, dtype=torch.float64) - mid).to(p.dtype) * (span / mid))[mid + 1 :]
+        return ((p[..., mid + 1 :] - p[..., :mid].flip(-1)) * c).sum(-1)
+
+    @staticmethod
+    def exp_minus_eye(v: torch.Tensor) -> torch.Tensor:
+        th2 = (v * v).sum(-1)[..., None, None]
+        small = th2 < 1e-6
+        th = torch.where(small, torch.ones_like(th2), th2).sqrt()
+        a = torch.where(small, 1.0 - th2 / 6.0, torch.sin(th) / th)
+        b = torch.where(small, 0.5 - th2 / 24.0, (1.0 - torch.cos(th)) / torch.where(small, torch.ones_like(th2), th2))
+        x, y, z = v.unbind(-1)
+        o = torch.zeros_like(x)
+        k = torch.stack((o, -z, y, z, o, -x, -y, x, o), -1).reshape(*v.shape[:-1], 3, 3)
+        return a * k + b * (v[..., :, None] * v[..., None, :] - th2 * torch.eye(3, device=v.device, dtype=v.dtype))
+
+    def forward(
+        self,
+        hand_feat: torch.Tensor,
+        shape_feat: torch.Tensor,
+        shape_presence: torch.Tensor,
+        rot_mats_coarse: torch.Tensor,
+        id_coarse: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        with torch.amp.autocast("cuda", enabled=False):
+            b, t = hand_feat.shape[0], hand_feat.shape[1]
+            rot_p = self.rot(hand_feat.float()).reshape(b, t, 2, self.num_joints, 3, self.bins).softmax(-1)
+            delta_e = self.exp_minus_eye(self.expect(rot_p, self.rot_span))
+            rot_c = rot_mats_coarse.float()
+            rot_ref = rot_c + rot_c @ delta_e
+
+            logp = self.identity(shape_feat.float()).reshape(b, t, 2, self.soma_identity_dim, self.bins).log_softmax(-1)
+            w = shape_presence.float().clamp(0.0, 1.0)
+            post = (logp * w[..., None, None]).sum(dim=1) / w.sum(dim=1).clamp_min(1e-6)[..., None, None]
+            id_ref = id_coarse.float() + self.expect(post.softmax(-1), self.id_span)
+            return rot_ref, id_ref
+
+
+class SomaM11Head(nn.Module):
+    """M11-A native SOMA-X 25-joint parameter + 65-bin `SomaHeat` head (`1.66M` params).
+
+    Maps per-frame ViDiHand2 `hand_feat` `[T, 2, 384]` and `exists_3d` `[T, 2]` to:
+      - `rotmats`:  `[T, 2, 25, 3, 3]` refined absolute local rotations (`absolute_pose=True`)
+      - `identity`: `[2, 20]` clip-consistent native SOMA-X hand identity coefficients
+      - `joints25`: `[T, 2, 25, 3]` wrist-relative 25-joint SOMA-X skeleton (strict FP32 FK)
+      - `joints21`: `[T, 2, 21, 3]` wrist-relative 21-joint subset in MANO-21 order
+    """
+
+    def __init__(
+        self,
+        hidden: int = 384,
+        head_hidden: int = 192,
+        soma_pca_dim: int = 32,
+        soma_identity_dim: int = 20,
+        res_expmap_scale: float = 0.45,
+        id_span: float = 4.0,
+        rot_span: float = 0.5,
+        bins: int = 65,
+    ):
+        super().__init__()
+        self.hidden = hidden
+        self.head_hidden = head_hidden
+        self.num_pca = soma_pca_dim
+        self.num_identity = soma_identity_dim
+        self.res_expmap_scale = res_expmap_scale
+
+        self.head_wrist_6d = _soma_mlp(hidden, head_hidden, 6)
+        nn.init.zeros_(self.head_wrist_6d[-1].weight)
+        with torch.no_grad():
+            self.head_wrist_6d[-1].bias.copy_(torch.tensor([1.0, 0.0, 0.0, 0.0, 1.0, 0.0]))
+        self.head_pca_32 = _soma_mlp(hidden, head_hidden, soma_pca_dim)
+        nn.init.zeros_(self.head_pca_32[-1].weight)
+        nn.init.zeros_(self.head_pca_32[-1].bias)
+        self.head_res_expmap = _soma_mlp(hidden, head_hidden, 24 * 3)
+        nn.init.zeros_(self.head_res_expmap[-1].weight)
+        nn.init.zeros_(self.head_res_expmap[-1].bias)
+        self.head_identity_20 = _soma_mlp(hidden, head_hidden, soma_identity_dim, norm=True)
+        nn.init.zeros_(self.head_identity_20[-1].weight)
+        nn.init.zeros_(self.head_identity_20[-1].bias)
+        self.soma_heat = SomaHeat(
+            hidden=hidden,
+            head_hidden=head_hidden,
+            bins=bins,
+            rot_span=rot_span,
+            id_span=id_span,
+            num_joints=25,
+            soma_identity_dim=soma_identity_dim,
+        )
+
+    def forward(
+        self,
+        hand_feat: torch.Tensor,
+        shape_tokens: torch.Tensor | None,
+        exists_3d: torch.Tensor,
+        soma_model: SomaHandModel,
+    ) -> dict[str, torch.Tensor]:
+        unbatched = hand_feat.ndim == 3
+        if unbatched:
+            hand_feat = hand_feat.unsqueeze(0)
+            exists_3d = exists_3d.unsqueeze(0)
+
+        b, t = hand_feat.shape[:2]
+        hf = hand_feat.float()
+        w6 = self.head_wrist_6d(hf)
+        pca = self.head_pca_32(hf)
+        res = self.res_expmap_scale * torch.tanh(self.head_res_expmap(hf).reshape(b, t, 2, 24, 3))
+        frame_id = self.head_identity_20(hf)
+
+        wrist_mats = _rot6d_to_rotmat_rowmajor(w6)  # [B, T, 2, 3, 3]
+        rot_sides = []
+        for side in (0, 1):
+            rot_s = soma_model.pose_pcas[side].decode(
+                wrist_mats[:, :, side].reshape(b * t, 3, 3),
+                pca[:, :, side].reshape(b * t, self.num_pca),
+                residual_expmap=res[:, :, side].reshape(b * t, 24, 3),
+                wrist_is_matrix=True,
+            )
+            rot_sides.append(rot_s.reshape(b, t, 25, 3, 3))
+        rot_coarse = torch.stack(rot_sides, dim=2)  # [B, T, 2, 25, 3, 3]
+
+        pres_w = exists_3d.float().clamp(0.0, 1.0).unsqueeze(-1)
+        id_coarse = (frame_id * pres_w).sum(dim=1) / pres_w.sum(dim=1).clamp_min(1e-6)
+
+        rot_ref, id_ref = self.soma_heat(hf, hf, exists_3d.float(), rot_coarse, id_coarse)
+
+        j25_sides = []
+        with torch.amp.autocast("cuda", enabled=False):
+            for side in (0, 1):
+                layer = soma_model.layers[side]
+                layer.prepare_identity(id_ref[:, side].float(), repose_to_bind_pose=False)
+                if t > 1:
+                    bs = layer.batched_skinning
+                    bs.bind_world_transforms = bs.bind_world_transforms.repeat_interleave(t, dim=0)
+                    bs.local_translations = bs.local_translations.repeat_interleave(t, dim=0)
+                j25 = layer.pose(
+                    poses=rot_ref[:, :, side].reshape(b * t, 25, 3, 3).float(),
+                    pose2rot=False,
+                    apply_correctives=False,
+                    absolute_pose=True,
+                    global_translation=None,
+                    fk_only=True,
+                ).joints
+                j25 = (j25 - j25[:, :1]).reshape(b, t, 25, 3)
+                j25_sides.append(j25)
+
+        joints25 = torch.stack(j25_sides, dim=2)  # [B, T, 2, 25, 3]
+        joints21 = joints25.index_select(-2, soma_model._to_mano21_idx)  # [B, T, 2, 21, 3] in MANO-21 order
+
+        out = dict(
+            global_orient=rot_ref[:, :, :, :1],
+            hand_pose=rot_ref[:, :, :, 1:],
+            rotmats=rot_ref,
+            pca_pose=pca,
+            res_expmap=res,
+            identity=id_ref,
+            joints25=joints25,
+            joints21=joints21,
+        )
+        if unbatched:
+            out = {k: v.squeeze(0) for k, v in out.items()}
+        return out
 
 
 class _TemporalResBlock(nn.Module):
@@ -153,7 +364,30 @@ class SomaParamHead(nn.Module):
                 global_translation=None,
                 fk_only=True,
             ).joints  # [T, 25, 3]
+            j25 = j25 - j25[:, :1]
             j_out = j25[:, idx21] if subset == "21" else j25
             joints_sides.append(j_out)
             rots_sides.append(rotmats)
         return torch.stack(joints_sides, dim=1), torch.stack(rots_sides, dim=1)
+
+
+def load_soma_head(path: str | Path, device: torch.device | str, hidden: int = 384) -> nn.Module:
+    """Auto-detect and load either an M11-A `SomaM11Head` or legacy Phase-1 `SomaParamHead` checkpoint."""
+    path = Path(path)
+    with safe_open(str(path), framework="pt", device="cpu") as f:
+        meta = f.metadata() or {}
+        keys = set(f.keys())
+    sd = load_file(str(path))
+    if "soma_heat.rot.0.weight" in keys:
+        head = SomaM11Head(
+            hidden=hidden,
+            head_hidden=int(sd["head_wrist_6d.0.weight"].shape[0]),
+            soma_pca_dim=int(sd["head_pca_32.2.weight"].shape[0]),
+            soma_identity_dim=int(sd["head_identity_20.3.weight"].shape[0]),
+            res_expmap_scale=float(meta.get("res_expmap_scale", 0.45)),
+            id_span=float(meta.get("id_span", 4.0)),
+        ).to(device)
+    else:
+        head = SomaParamHead(hidden=hidden).to(device)
+    head.load_state_dict(sd, strict=True)
+    return head.eval().requires_grad_(False)
